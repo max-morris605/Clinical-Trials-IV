@@ -1,0 +1,521 @@
+---
+title: "CT2"
+author: "Max Morris"
+date: "2026-04-04"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+
+binary_sim = function(nsim, N, pi_C, pi_T, alpha = 0.05) {
+  H0_reject_vec = rep(NA, nsim)
+  
+  for (i in 1:nsim) {
+    # Simulate the number of "echoes within 10 days" successes in each arm
+    # Each participant independently has probability pi_C or pi_T
+    rC = rbinom(1, size = N, prob = pi_C)
+    rT = rbinom(1, size = N, prob = pi_T)
+    
+    # Test H0: pi_T = pi_C using a two-proportion chi-squared test
+    # correct=FALSE matches the arcsin formula derivation in the notes (Section 5.2)
+    test = prop.test(c(rT, rC), c(N, N),
+                     alternative = "two.sided",
+                     correct = FALSE)
+    
+    H0_reject_vec[i] = ifelse(test$p.value < alpha, 1, 0)
+  }
+  
+  return(mean(H0_reject_vec))
+}
+
+```
+
+```{r}
+
+pi_C = 0.6
+pi_T = 0.45
+
+
+z_alpha = qnorm(0.975)   # 1.96
+z_beta  = qnorm(0.9)     # 1.282
+
+N_formula = (z_beta + z_alpha)^2 /
+  (2 * (asin(sqrt(pi_T)) - asin(sqrt(pi_C)))^2)
+
+```
+
+```{r}
+cat("Formula-based N per group:", ceiling(N_formula), "\n")
+
+N_candidates = seq(100, 400, by = 10)
+
+results = data.frame(N = N_candidates,
+                     mean_power = NA,
+                     pct10_power = NA)
+
+set.seed(123)  # for reproducibility
+
+for (j in seq_along(N_candidates)) {
+  N = N_candidates[j]
+  sim_vec = rep(NA, 100)
+  
+  for (i in 1:100) {
+    sim_vec[i] = binary_sim(nsim = 1000, N = N,
+                            pi_C = pi_C, pi_T = pi_T)
+  }
+  
+  results$mean_power[j]  = mean(sim_vec)
+  results$pct10_power[j] = quantile(sim_vec, 0.1)
+}
+
+required_N = results$N[which(results$pct10_power >= 0.9)[1]]
+mean_N = results$N[which(results$mean_power >= 0.9)[1]]
+cat("Required N per group:", required_N, "\n")
+cat("Total participants required:", required_N * 2, "\n")
+```
+
+```{r}
+library(ggplot2)
+
+p <- ggplot(results, aes(x = N)) +
+  geom_line(aes(y = mean_power, colour = "Mean power")) +
+  geom_line(aes(y = pct10_power, colour = "10th percentile")) +
+  geom_hline(yintercept = 0.9, linetype = "dashed") +
+  geom_vline(xintercept = required_N, linetype = "dotted") +
+  labs(title = "Simulated power vs. sample size per group (STEE trial)",
+       x = "N per group", y = "Empirical power",
+       colour = "") +
+  theme_bw()
+png("Coarse_Grid.png", width = 2400, height = 1800, type = "cairo", res = 600)
+
+p
+
+dev.off()
+```
+
+```{r}
+
+N_candidates_fine = seq(230, 250, by = 1)
+
+results_fine = data.frame(N = N_candidates_fine,
+                          mean_power = NA,
+                          pct10_power = NA)
+
+for (j in seq_along(N_candidates_fine)) {
+  N = N_candidates_fine[j]
+  sim_vec = rep(NA, 100)
+  for (i in 1:100) {
+    sim_vec[i] = binary_sim(nsim = 1000, N = N, pi_C = 0.6, pi_T = 0.45)
+  }
+  results_fine$mean_power[j]  = mean(sim_vec)
+  results_fine$pct10_power[j] = quantile(sim_vec, 0.1)
+}
+
+mean_N    = results_fine$N[which(results_fine$mean_power  >= 0.9)[1]]
+robust_N  = results_fine$N[which(results_fine$pct10_power >= 0.9)[1]]
+
+cat("N from mean power:       ", mean_N, "\n")
+cat("N from 10th percentile:  ", robust_N, "\n")
+```
+
+```{r}
+q <- ggplot(results_fine, aes(x = N)) +
+  geom_line(aes(y = mean_power, colour = "Mean power")) +
+  geom_line(aes(y = pct10_power, colour = "10th percentile")) +
+  geom_hline(yintercept = 0.9, linetype = "dashed") +
+  geom_vline(xintercept = robust_N, linetype = "dotted") +
+  labs(title = "Simulated power vs. sample size per group (STEE trial)",
+       x = "N per group", y = "Empirical power",
+       colour = "") +
+  theme_bw()
+
+ggsave("second_N.png", plot = q, width = 8, height = 6, dpi = 600)
+```
+
+
+```{r}
+
+source("allocation functions.R")
+
+library(tidyverse)
+df <- read.csv("participant_data.csv")
+
+summary(df |> select(-ID))
+
+library(Minirand)
+library(gtsummary)
+library(gt)
+
+
+# Bin age into groups (as discussed)
+df$age_group <- cut(df$Age,
+                    breaks = c(15, 20, 30, Inf),
+                    labels = c("16 to 20", "21 to 30", "31 to 44"))
+# 16-20, 21-30, 31+  
+
+# Encode Sex
+df$sex_num <- ifelse(df$Sex == "M", 0, 1)
+
+# Encode StressScore
+df$stress_num <- as.numeric(factor(df$StressScore, 
+                                   levels = c("low", "moderate", "high")))
+
+# Bin baseline_STEE (expected mean ~5, so split sensibly)
+df$stee_group <- cut(df$baseline_STEE,
+                     breaks = c(2, 4, 6, Inf),
+                     labels = c("less than 5", "5 to 6", "more than 6"))
+# 3-4 (low), 5-6 (moderate), 7+ (high)
+```
+
+```{r}
+covmat <- data.frame(
+  sex_num   = df$sex_num,
+  stress_num = df$stress_num,
+  age_group  = as.numeric(df$age_group),
+  stee_group = as.numeric(df$stee_group)
+)
+
+# ── Step 3: Run minimisation ─────────────────────────────────────────────────
+nsample <- nrow(df)
+res <- rep(NA, nsample)
+res[1] <- sample(c(0, 1), 1, prob = c(0.5, 0.5), replace = TRUE)
+
+for (j in 2:nsample) {
+  res[j] <- Minirand(
+    covmat  = covmat,
+    j,
+    covwt   = rep(1, 4) / 4,   # equal weights across 4 covariates
+    ratio   = c(1, 1),          # equal allocation 1:1
+    ntrt    = 2,
+    trtseq  = c(0, 1),
+    method  = "Range",
+    result  = res,
+    p       = 0.8               # biased coin probability
+  )
+}
+
+df$treat <- res
+
+
+
+# Double check all columns exist before running tbl_summary
+colnames(covmat)
+
+
+```
+
+```{r}
+# Then use original df columns directly to avoid the issue
+
+df$treat <- factor(df$treat, 
+                   levels = c(0, 1), 
+                   labels = c("Control", "Treatment"))
+
+tbl <- tbl_summary(
+  data = data.frame(
+    Sex          = df$Sex,
+    StressScore  = df$StressScore,
+    AgeGroup     = df$age_group,
+    BaselineSTEE = df$stee_group,
+    treat        = df$treat
+  ),
+  by = "treat",
+  label = list(
+    Sex          ~ "Sex",
+    StressScore  ~ "Stress Score",
+    AgeGroup     ~ "Age Group",
+    BaselineSTEE ~ "Baseline STEE"
+  )
+) |>
+  add_overall() |>
+  add_p()        # adds a p-value column — useful to show balance is good
+
+tbl
+# ── Step 4: Check balance ────────────────────────────────────────────────────
+df$treat_num <- res  # keep numeric version for Minirand functions
+df$treat <- factor(res, levels = c(0,1), labels = c("Control", "Treatment"))
+
+# Then use treat_num for imbalance checks
+imbalance(df, "treat_num")
+
+all_factors <- c("sex_num" ,   "stress_num", "age_group",  "stee_group")
+marg_imbalance(df, "treat_num", all_factors)
+
+
+
+gt_tbl <- as_gt(tbl)
+gtsave(gt_tbl, "allocation_table.tex")
+
+# ── Step 5: Save allocated data ──────────────────────────────────────────────
+df$arm <- factor(res, levels = c(0, 1), labels = c("A", "B"))
+
+colnames(df)
+write.csv(df |> select(-age_group, -sex_num, -stress_num, -stee_group, -treat_num, -treat), "allocated_data.csv", row.names = FALSE, quote = FALSE)
+```
+
+```{r}
+trial.df <- read.csv("trial_results.csv")
+trial.df$arm <- factor(trial.df$arm, levels = c("A", "B"), labels = c("C", "T"))
+head(trial.df)
+```
+
+
+```{R}
+df <- trial.df
+
+df$age_group <- cut(df$Age,
+                    breaks = c(15, 20, 30, Inf),
+                    labels = c("1", "2", "3"))
+# 16-20, 21-30, 31+  
+
+# Encode Sex
+df$sex_num <- ifelse(df$Sex == "M", 0, 1)
+
+# Encode StressScore
+df$stress_num <- as.numeric(factor(df$StressScore, 
+                                   levels = c("low", "moderate", "high")))
+
+# Bin baseline_STEE (expected mean ~5, so split sensibly)
+df$stee_group <- cut(df$baseline_STEE,
+                     breaks = c(2, 4, 6, Inf),
+                     labels = c("1", "2", "3"))
+
+
+df$treat <- factor(df$arm, 
+                   levels = c("C", "T"), 
+                   labels = c("Control", "Treatment"))
+
+tbl <- tbl_summary(
+  data = data.frame(
+    Sex          = df$Sex,
+    StressScore  = df$StressScore,
+    AgeGroup     = df$age_group,
+    BaselineSTEE = df$stee_group,
+    treat        = df$treat
+  ),
+  by = "treat",
+  label = list(
+    Sex          ~ "Sex",
+    StressScore  ~ "Stress Score",
+    AgeGroup     ~ "Age Group",
+    BaselineSTEE ~ "Baseline STEE"
+  )
+) |>
+  add_overall() |>
+  add_p()        # adds a p-value column — useful to show balance is good
+
+tbl
+# ── Step 4: Check balance ────────────────────────────────────────────────────
+df$treat_num <- res  # keep numeric version for Minirand functions
+df$treat <- factor(res, levels = c(0,1), labels = c("Control", "Treatment"))
+
+# Then use treat_num for imbalance checks
+imbalance(df, "treat_num")
+
+all_factors <- c("sex_num" ,   "stress_num", "age_group",  "stee_group")
+marg_imbalance(df, "treat_num", all_factors)
+
+
+
+gt_tbl <- as_gt(tbl)
+gtsave(gt_tbl, "allocation_table.tex")
+
+
+
+```
+
+
+```{r}
+library(car)
+model_base <- glm(outcome ~  arm + Sex + StressScore + 
+                    Age + baseline_STEE,
+                  data = trial.df,
+                  family = binomial(link = "logit"))
+summary(model_base)
+vif(model_base)
+```
+
+```{r}
+coefs <- summary(model_base)$coefficients
+
+res_tab <- data.frame(
+  Covariate = rownames(coefs),
+  Estimate = coefs[, "Estimate"],
+  SE = coefs[, "Std. Error"],
+  p_value = coefs[, "Pr(>|z|)"]
+)
+
+res_tab$OR <- exp(res_tab$Estimate)
+res_tab$CI_low <- exp(res_tab$Estimate - 1.96 * res_tab$SE)
+res_tab$CI_high <- exp(res_tab$Estimate + 1.96 * res_tab$SE)
+
+res_tab <- res_tab[, c("Covariate", "OR", "CI_low", "CI_high", "p_value")]
+res_tab
+
+res_tab$OR <- round(res_tab$OR, 3)
+res_tab$CI_low <- round(res_tab$CI_low, 3)
+res_tab$CI_high <- round(res_tab$CI_high, 3)
+res_tab$p_value <- signif(res_tab$p_value, 3)
+
+res_tab
+
+```
+
+```{r}
+# Residuals
+plot(model_base)
+
+# ROC / discrimination
+library(pROC)
+roc_base <- roc(trial.df$outcome, fitted(model_base))
+plot(roc_base, main = "ROC - base model")
+auc(roc_base)
+```
+
+
+
+
+
+
+```{r}
+# Summarise observed proportions by covariate combinations
+stee_sum <- trial.df %>%
+  group_by(arm, StressScore, Sex) %>%  # only factor variables
+  summarise(
+    obs_prop = mean(as.numeric(outcome)),
+    n = n(),
+    .groups = "keep"
+  )
+
+# For predict, you need representative values of continuous vars
+stee_sum$Age <- mean(trial.df$Age)
+stee_sum$baseline_STEE <- mean(trial.df$baseline_STEE)
+
+fit_sum <- predict(model_base,
+                   newdata = stee_sum,
+                   se.fit = TRUE, type = "response")
+stee_sum$fit    <- fit_sum$fit
+stee_sum$fit_se <- fit_sum$se.fit
+# Calibration plot
+ggplot(stee_sum, aes(x = StressScore, col = arm)) +
+  geom_point(aes(y = obs_prop, size = n), pch = 16) +
+  geom_line(aes(y = fit), linetype = 2) +
+  geom_ribbon(aes(ymin = fit - 1.96*fit_se,
+                  ymax = fit + 1.96*fit_se,
+                  fill = arm), alpha = 0.3) +
+  facet_wrap("Sex") +
+  theme_bw() +
+  labs(y = "Probability of echoes within 10 days",
+       title = "Calibration plot — observed vs fitted")
+```
+
+```{r}
+# Create grouped baseline STEE variable for calibration display
+trial.df$stee_group <- cut(
+  trial.df$baseline_STEE,
+  breaks = c(2, 4, 6, Inf),
+  labels = c("Low", "Medium", "High")
+)
+
+# Summarise observed proportions by arm, stress score and grouped baseline STEE
+cal_sum <- trial.df %>%
+  dplyr::group_by(arm, StressScore, stee_group) %>%
+  dplyr::summarise(
+    obs_prop = mean(outcome == 1),
+    n = dplyr::n(),
+    .groups = "drop"
+  )
+
+# Hold remaining covariates fixed at representative values for prediction
+cal_sum$Age <- mean(trial.df$Age, na.rm = TRUE)
+
+# Set Sex to the reference category used in the model
+# Change "F" to "M" if your model reference level is male instead
+cal_sum$Sex <- factor("F", levels = levels(trial.df$Sex))
+
+# Map grouped baseline STEE back to representative numeric values
+cal_sum$baseline_STEE <- dplyr::case_when(
+  cal_sum$stee_group == "Low" ~ 3,
+  cal_sum$stee_group == "Medium" ~ 5,
+  cal_sum$stee_group == "High" ~ 7
+)
+
+# Ensure factor levels match the fitted model data
+cal_sum$arm <- factor(cal_sum$arm, levels = levels(trial.df$arm))
+cal_sum$StressScore <- factor(cal_sum$StressScore, levels = levels(trial.df$StressScore))
+cal_sum$stee_group <- factor(cal_sum$stee_group, levels = c("Low", "Medium", "High"))
+
+# Predicted probabilities from the fitted model
+fit_sum <- predict(
+  model_base,
+  newdata = cal_sum,
+  se.fit = TRUE,
+  type = "response"
+)
+
+cal_sum$fit <- fit_sum$fit
+cal_sum$fit_se <- fit_sum$se.fit
+
+# Grouped calibration plot
+ggplot(cal_sum, aes(x = StressScore, colour = arm, group = arm)) +
+  geom_point(aes(y = obs_prop, size = n), pch = 16) +
+  geom_line(aes(y = fit), linetype = 2) +
+  geom_ribbon(
+    aes(
+      ymin = pmax(0, fit - 1.96 * fit_se),
+      ymax = pmin(1, fit + 1.96 * fit_se),
+      fill = arm
+    ),
+    alpha = 0.25,
+    colour = NA
+  ) +
+  facet_wrap(~ stee_group) +
+  theme_bw() +
+  labs(
+    x = "Stress score",
+    y = "Probability of echoes within 10 days",
+    title = "Grouped calibration plot: observed vs fitted probabilities",
+    size = "Group size",
+    colour = "Arm",
+    fill = "Arm"
+  )
+```
+
+```{r}
+model2 <- glm(outcome ~  arm + Sex + StressScore + Age+ 
+                    I(Age^2) + baseline_STEE,
+                  data = trial.df,
+                  family = binomial(link = "logit"))
+summary(model2)
+vif(model2)
+
+```
+
+```{r}
+library(pROC)
+roc2 <- roc(trial.df$outcome, fitted(model2))
+plot(roc2, main = "ROC - base model")
+auc(roc2)
+```
+
+```{r}
+trial.df$Age_c <- trial.df$Age - mean(trial.df$Age)
+
+model_agequad <- glm(
+  outcome ~ arm + Sex + StressScore + Age_c + I(Age_c^2) + baseline_STEE,
+  data = trial.df,
+  family = binomial(link = "logit")
+)
+
+summary(model_agequad)
+vif(model_agequad)
+
+library(pROC)
+roc2 <- roc(trial.df$outcome, fitted(model_agequad))
+plot(roc2, main = "ROC - base model")
+auc(roc2)
+```

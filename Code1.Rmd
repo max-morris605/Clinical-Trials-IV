@@ -1,0 +1,397 @@
+---
+title: "Report"
+author: "Max Morris"
+date: "2026-02-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, echo = FALSE}
+library(gtsummary)
+library(blockrand)
+library(Minirand)
+library(randomizeR)
+library(tidyverse)
+
+set.seed(2026)
+
+df <- read.csv("participant_data.csv")
+df.num <- df
+df <- df |> 
+  mutate(sex = as.factor(sex)) |> 
+  select(-ID)
+
+
+```
+
+Must bin the continuous variables for the stratified sampling as we need certain classes/groups to identify stratas. If we create too many bins, the number of strata will become difficult to manage. so must carefully consider.
+
+```{r}
+
+
+summary(df$baseline_tempdiff)
+
+df$base_tempdiff_f[df$baseline_tempdiff < 9.544] <-  "low"
+df$base_tempdiff_f[df$baseline_tempdiff >= 9.544] <-  "high"
+
+df$base_tempdiff_f <- factor(df$base_tempdiff_f, levels = c("low", "high"))
+
+df <- df |> 
+  select(-baseline_tempdiff)
+table(df$base_tempdiff_f)
+
+
+summary(df$age)
+
+df$age_f[df$age < 58] <-  "< 58"
+df$age_f[df$age >= 58] <-  "> 58"
+
+df$age_f <- factor(df$age_f, levels = c("< 58", "> 58"))
+
+df <- df |> 
+  select(-age)
+table(df$age_f)
+
+summary(df$weight)
+
+df$weight_f[df$weight < 73] <-  "< 73kg"
+df$weight_f[df$weight >= 73] <-  "> 73kg"
+
+df$weight_f <- factor(df$weight_f, levels = c("< 73kg", "> 73kg"))
+
+df <- df |> 
+  select(-weight)
+table(df$weight_f)
+
+summary(df$rmr)
+
+df$rmr_f[df$rmr < 1500] <-  "low"
+df$rmr_f[df$rmr >= 1500] <-  "high"
+
+df$rmr_f <- factor(df$rmr_f, levels = c("low", "high"))
+
+df <- df |> 
+  select(-rmr)
+table(df$rmr_f)
+
+
+all_factors <- c("sex", "base_tempdiff_f", "rmr_f", "weight_f", "age_f")
+
+```
+
+
+```{r, echo=FALSE}
+source("allocation functions.R")
+```
+
+## allocation methods
+```{r, echo=FALSE}
+df.srs <- srs(df, c("T", "C"))
+tbl_summary(df.srs, by = "treat")
+
+imbalance(df.srs, "treat")
+
+marg_imbalance(df.srs, "treat", c("sex", "base_tempdiff_f"))
+
+all_factors <- c("sex", "base_tempdiff_f", "rmr_f", "weight_f", "age_f")
+
+marg_imbalance(df.srs, "treat", all_factors)
+
+
+
+brand.df <- blockrand(nrow(df), levels = c("T", "C"))
+
+df.brand <- df.srs
+
+df.brand$treat <- brand.df$treatment[1:nrow(df.brand)]
+
+tbl_summary(df.brand, by = "treat")
+
+imbalance(df.brand, "treat")
+
+marg_imbalance(df.brand, "treat", all_factors) #best so far
+
+
+df.bcoin <- biased_coin(df, p = 0.50)
+tbl_summary(df.bcoin, by = "treat")
+
+imbalance(df.bcoin, "treat")
+
+marg_imbalance(df.bcoin, "treat", all_factors)
+
+
+
+
+r <- 3
+s<-1
+
+
+urn <- udPar(N = nrow(df), ini = r, add = s, groups = c("T","C"))
+
+treat.urn <- genSeq(urn)
+
+df.urn <- df |> 
+  mutate(treat = t(treat.urn@M))
+
+tbl_summary(df.urn, by = "treat")
+```
+
+
+## now stratifying!!!
+
+```{r, echo=FALSE}
+
+strat_gen_sm <- df |> 
+  group_split(sex, base_tempdiff_f, rmr_f, age_f, weight_f)
+
+strat_gen_sm[[1]]
+
+df |>
+  group_by(sex, base_tempdiff_f, rmr_f, age_f, weight_f) |>
+  summarise(count = n())
+
+
+alloc_list = list()
+# The loop works through the stratified data frames, applies SRS to allocate patients
+# and stores them in alloc_list
+for (i in 1:length(strat_gen_sm)){
+  alloc_list[[i]] = srs(strat_gen_sm[[i]])
+}
+# bind all the data frames back together again
+alloc_full= dplyr::bind_rows(alloc_list)
+# re-order according to ID variable
+
+tbl_summary(alloc_full, by = "treat")
+marg_imbalance(alloc_full, "treat", all_factors)
+
+```
+
+
+USE MINIMISATION
+```{r, echo = FALSE}
+library(gt)
+nsample = nrow(df)
+res = rep(NA, nsample)
+res[1] = sample(c(0,1), 1, replace = TRUE, prob = c(0.5,0.5)) 
+# work through the remaining patients sequentially
+for (j in 2:nsample){
+  # get treatment assignment sequentially for all subjects
+  # The vector res is updated and so all previous allocations are accounted for
+  # covmat is the data frame of participant data - including only the covariates
+  res[j] <- Minirand(
+    covmat=df[ ,1:5], j, covwt=rep(1,5)/5, ratio=c(1,1), ntrt=2, trtseq=c(0,1), method="Range", result=res, p = 0.9
+  )
+}
+
+df$treat = res
+
+tbl <- tbl_summary(df, by = "treat")
+
+gt_tbl <- as_gt(tbl)
+gtsave(gt_tbl, "allocation_table.tex")
+imbalance(df, "treat")
+marg_imbalance(df, "treat", all_factors)
+
+df.num$arm <- factor(res,
+                     levels = c(0, 1),
+                     labels = c("C", "T"))
+
+write.csv(df.num, "allocated_data.csv", row.names=FALSE, quote=FALSE)
+tbl
+```
+
+
+
+```{r, echo = FALSE}
+trial.df <- read.csv("trial_results.csv")
+trial.df<-trial.df |> select(-ID)
+```
+
+```{r}
+
+ggplot(data=trial.df, aes(x=baseline_tempdiff)) + geom_histogram()
+ggplot(data=trial.df, aes(x=endline_tempdiff)) + geom_histogram()
+
+
+library(tidyr)
+library(ggplot2)
+
+trial.long <- trial.df %>%
+  pivot_longer(cols = c(baseline_tempdiff, endline_tempdiff),
+               names_to = "time",
+               values_to = "tempdiff")
+png(file="outcome_plot.png",type="cairo",width=1800,height=1200,res=200)
+ggplot(trial.long, aes(x = tempdiff)) +
+  geom_histogram(bins = 20, fill = "orange", colour = "black") +
+  facet_wrap(~ time) +
+  theme_minimal()
+dev.off()
+
+```
+
+looks normally distributed so no need for any transformations
+
+```{r, echo= FALSE}
+sd(trial.df$endline_tempdiff[trial.df$arm == "T"])
+
+sd(trial.df$endline_tempdiff[trial.df$arm == "C"])
+```
+
+Since the standard deviation differs I believe that it is unsuitable to perform a t.test for differences.
+
+Actually find the differences first and then find the sd's
+
+```{r, echo= FALSE}
+trial.df$diff <- trial.df$endline_tempdiff - trial.df$baseline_tempdiff
+
+
+sd(trial.df$diff[trial.df$arm == "T"])
+
+sd(trial.df$diff[trial.df$arm == "C"])
+```
+These sd's are comparable so we will start with a t.test of differences.
+
+```{r, echo= FALSE}
+t.test(
+  x=trial.df$diff[trial.df$arm == "T"],
+  y=trial.df$diff[trial.df$arm == "C"],
+  alternative = "two.sided",
+  var.equal=T, # this makes the method use pooled variances, as we did in lectures
+  conf.level = 0.95 # note that this is 1-alpha
+)
+```
+This is significant.
+
+
+Ancova
+```{r, echo= FALSE}
+#now to include covariates
+trial.df.model <- trial.df |> select(-wellness_score)
+
+lm.trial.full <- lm(endline_tempdiff ~., data = trial.df.model)
+
+summary(lm.trial.full)
+
+tbl_regression(lm.trial.full)
+
+library(ggplotify)
+library(gridExtra)
+
+# Capture summary output
+model_summary <- capture.output(summary(lm.trial.full))
+
+# Convert to grob
+grob <- grid::textGrob(paste(model_summary, collapse = "\n"),
+                       x = 0, y = 1,
+                       just = c("left", "top"),
+                       gp = grid::gpar(fontfamily = "mono", fontsize = 8))
+
+# Save as image
+png("model_summary.png", width = 900, height = 1200, res = 150)
+grid::grid.draw(grob)
+dev.off()
+
+
+```
+
+
+In bothmodels the p values is about 0.002-0.003 so significant for the arm they are in
+
+
+```{R, echo= FALSE}
+
+trial.df$resid1 = resid(lm.trial.full)
+trial.df$fitted1 = fitted(lm.trial.full)
+
+ggplot(data=trial.df, aes(x=fitted1, y=resid1, col=arm)) + geom_point()
+
+
+ggplot(data=trial.df, aes(x=baseline_tempdiff, y=resid1, col=arm)) + geom_point()
+
+
+ggplot(data=trial.df, aes(x=resid1, fill=arm)) + geom_histogram(bins=20)
+
+library(car)
+vif(lm.trial.full)
+```
+
+need to think whether or not the covariates show linear behaviour or whether being older increases result in larger than a linear scale.
+
+Also high VIF for the rmr and weight so remove due to multicollinearity present in these variables
+
+```{r, echo= FALSE}
+
+trial.df.model.final <- trial.df.model |> select(-rmr, -weight)
+lm.trial.final <- lm(endline_tempdiff~.,
+                   data = trial.df.model.final)
+
+
+```
+
+It is also now clear the age and sex do not have a significant effect on our outcome so remove these variables
+
+```{r, echo= FALSE}
+
+s <- summary(lm.trial.final)
+s
+
+model_summary2 <- capture.output(summary(lm.trial.final))
+
+# Convert to grob
+grob2 <- grid::textGrob(paste(model_summary2, collapse = "\n"),
+                       x = 0, y = 1,
+                       just = c("left", "top"),
+                       gp = grid::gpar(fontfamily = "mono", fontsize = 8))
+
+# Save as image
+png("model_summary2.png", width = 900, height = 1200, res = 150)
+grid::grid.draw(grob2)
+dev.off()
+
+
+trial.df$resid1 = resid(lm.trial.final)
+trial.df$fitted1 = fitted(lm.trial.final)
+png(file="fitted_residuals.png",type="cairo",width=1800,height=1200,res=200)
+ggplot(data=trial.df, aes(x=fitted1, y=resid1, col=arm)) + geom_point()
+dev.off()
+png(file="baseline_residuals.png",type="cairo",width=1800,height=1200,res=200)
+ggplot(data=trial.df, aes(x=baseline_tempdiff, y=resid1, col=arm)) + geom_point()
+dev.off()
+
+ggplot(data=trial.df, aes(x=resid1, fill=arm)) + geom_histogram(bins=20)
+
+library(car)
+vif(lm.trial.final)
+
+
+tau_hat <- s$coefficients[5,1]
+se <- s$coefficients[5,2]
+t_val <- s$coefficients[5,3]
+p <- s$coefficients
+s$coefficients["armT","Std. Error"]
+CI <- tau_hat + 1.983*c(-se,  se)
+
+t_val < CI[2] & t_val > CI[1]
+plot(lm.trial.final, which = 3)
+lmtest::bptest(lm.trial.final)
+```
+may need to plot normally distributed residuals and also outcome
+
+t_0.025_106 = 1.983
+
+
+```{r}
+lm_int <- lm(endline_tempdiff ~ baseline_tempdiff * arm + sex + age, data = trial.df.model.final)
+summary(lm_int)   # look at baseline_tempdiff:arm p-value
+
+
+ggplot(trial.df.model.final, aes(x = baseline_tempdiff, y = endline_tempdiff, colour = arm)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, formula = y ~ x) +
+  theme_minimal()
+```
+
+maybe do it weighted in terms of concentration.
